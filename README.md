@@ -19,7 +19,7 @@ Python 3.8 or newer.
 ## Quick start
 
 ```sh
-python server.py
+python filehost.py
 ```
 
 Then open http://localhost:8000. Files are stored in `./uploads`, which is created if it doesn't exist.
@@ -37,13 +37,13 @@ Then open http://localhost:8000. Files are stored in `./uploads`, which is creat
 Example:
 
 ```sh
-python server.py -p 8080 -d /srv/files --token s3cret --max-size 500
+python filehost.py -p 8080 -d /srv/files --token s3cret --max-size 500
 ```
 
 The token can also be set through the environment instead of the command line:
 
 ```sh
-FILEHOST_TOKEN=s3cret python server.py
+FILEHOST_TOKEN=s3cret python filehost.py
 ```
 
 ## HTTP API
