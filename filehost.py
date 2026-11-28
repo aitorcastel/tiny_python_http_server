@@ -7,13 +7,16 @@ Features
   * Streams uploads straight to disk (no size held in memory)
   * Downloads with proper Content-Type, caching (304) and resumable Range requests
   * Optional token auth for uploads/deletes (downloads stay public)
+  * Optional private mode: downloads and listing require the auth header too
   * Upload size limit, safe filenames, no overwrites ("name (1).ext")
 
 Usage
   python filehost.py                         # serve ./uploads on :8000
   python filehost.py -p 8080 -d /srv/files --token s3cret --max-size 500
+  python filehost.py --token s3cret --private   # downloads need the header too
 
-CLI uploads
+CLI usage
+  curl -O http://localhost:8000/photo.jpg -H "Authorization: Bearer s3cret"   # --private
   curl -T photo.jpg http://localhost:8000/photo.jpg -H "Authorization: Bearer s3cret"
   curl -X DELETE http://localhost:8000/photo.jpg -H "Authorization: Bearer s3cret"
 """
@@ -63,6 +66,7 @@ class FileHostHandler(SimpleHTTPRequestHandler):
     # set from main()
     root = "uploads"
     token = None
+    private = False
     max_bytes = 0
 
     def __init__(self, *args, **kwargs):
@@ -74,14 +78,20 @@ class FileHostHandler(SimpleHTTPRequestHandler):
         path = unquote(urlsplit(self.path).path).lstrip("/")
         return safe_name(path) if path else None
 
-    def _authorized(self) -> bool:
+    def _authorized(self, header_only=False) -> bool:
         if not self.token:
             return True
         auth = self.headers.get("Authorization", "")
         if auth == f"Bearer {self.token}":
             return True
+        if header_only:
+            return False
         qs = parse_qs(urlsplit(self.path).query)
         return qs.get("token", [None])[0] == self.token
+
+    def _read_allowed(self) -> bool:
+        """In private mode, reads need the Authorization header (no ?token=)."""
+        return not self.private or self._authorized(header_only=True)
 
     def _json(self, code, payload):
         body = json.dumps(payload).encode()
@@ -105,6 +115,8 @@ class FileHostHandler(SimpleHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/":
             return self._index()
+        if not self._read_allowed():
+            return self._json(401, {"error": "unauthorized"})
         if path == "/api/files":
             return self._json(200, self._files())
         name = self._path_name()
@@ -116,7 +128,12 @@ class FileHostHandler(SimpleHTTPRequestHandler):
         return super().do_GET()  # handles Content-Type, Last-Modified, 304
 
     def do_HEAD(self):
-        if urlsplit(self.path).path in ("/", "/api/files"):
+        path = urlsplit(self.path).path
+        if path != "/" and not self._read_allowed():
+            self.send_response(401)
+            self.end_headers()
+            return
+        if path in ("/", "/api/files"):
             self.send_response(200)
             self.end_headers()
             return
@@ -221,10 +238,11 @@ class FileHostHandler(SimpleHTTPRequestHandler):
 
     # ---------- UI ----------
     def _index(self):
-        total = sum(f["size"] for f in self._files())
+        total = "-" if self.private else human(sum(f["size"] for f in self._files()))
         page = INDEX_HTML.replace("{{AUTH}}", "true" if self.token else "false") \
+                         .replace("{{PRIVATE}}", "true" if self.private else "false") \
                          .replace("{{LIMIT}}", str(self.max_bytes)) \
-                         .replace("{{TOTAL}}", html.escape(human(total)))
+                         .replace("{{TOTAL}}", html.escape(total))
         body = page.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -259,7 +277,7 @@ INDEX_HTML = r"""<!doctype html>
 <h1>File Host</h1><p class="sub">Total stored: <span id="total">{{TOTAL}}</span></p>
 
 <div class="card" id="authbox" hidden>
-  <label for="token">Access token (needed to upload or delete)</label>
+  <label for="token" id="tokenlabel">Access token (needed to upload or delete)</label>
   <input type="password" id="token" placeholder="token">
 </div>
 
@@ -272,27 +290,45 @@ INDEX_HTML = r"""<!doctype html>
 <div class="card"><div id="list"></div></div>
 
 <script>
-const AUTH={{AUTH}}, LIMIT={{LIMIT}};
+const AUTH={{AUTH}}, PRIVATE={{PRIVATE}}, LIMIT={{LIMIT}};
 const $=s=>document.querySelector(s);
 const fmt=n=>{const u=["B","KB","MB","GB","TB"];let i=0;while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):n)+" "+u[i]};
 const tokenEl=$("#token");
 if(AUTH){$("#authbox").hidden=false;try{tokenEl.value=localStorage.getItem("fh_token")||""}catch(e){}
-  tokenEl.oninput=()=>{try{localStorage.setItem("fh_token",tokenEl.value)}catch(e){}}}
+  tokenEl.oninput=()=>{try{localStorage.setItem("fh_token",tokenEl.value)}catch(e){}if(PRIVATE)refresh()}}
+if(PRIVATE)$("#tokenlabel").textContent="Access token (needed to view, download, upload or delete)";
 if(LIMIT)$("#limit").textContent="Max "+fmt(LIMIT)+" per file";
 const hdrs=()=>AUTH?{"Authorization":"Bearer "+tokenEl.value}:{};
 
+// Fetch with the auth header and save the result, so downloads work in private mode.
+async function download(f,e){
+  const btn=e.currentTarget, label=btn.textContent; btn.disabled=true; btn.textContent="...";
+  try{
+    const res=await fetch("/"+encodeURIComponent(f.name),{headers:hdrs(),cache:"no-store"});
+    if(!res.ok){let m=res.status+" "+res.statusText;try{m=(await res.json()).error}catch(_){}throw new Error(m)}
+    const a=document.createElement("a"); a.href=URL.createObjectURL(await res.blob()); a.download=f.name;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+  }catch(err){alert("Download failed: "+err.message)}
+  finally{btn.disabled=false; btn.textContent=label}
+}
+
 async function refresh(){
-  const files=await (await fetch("/api/files",{cache:"no-store"})).json();
+  const list=$("#list");
+  const res=await fetch("/api/files",{cache:"no-store",headers:PRIVATE?hdrs():{}});
+  if(!res.ok){list.innerHTML='<div class="empty">Enter the access token to see files</div>';$("#total").textContent="-";return}
+  const files=await res.json();
   $("#total").textContent=fmt(files.reduce((a,f)=>a+f.size,0));
-  const list=$("#list"); list.innerHTML="";
+  list.innerHTML="";
   if(!files.length){list.innerHTML='<div class="empty">No files yet</div>';return}
   for(const f of files){
     const url="/"+encodeURIComponent(f.name), r=document.createElement("div"); r.className="row";
-    r.innerHTML=`<div class="name"><a href="${url}" target="_blank"></a></div>
+    r.innerHTML=`<div class="name"><a href="${url}" target="_blank" rel="noopener"></a></div>
       <span class="meta">${fmt(f.size)} · ${new Date(f.mtime*1000).toLocaleString()}</span>
-      <button class="copy">Copy link</button><a href="${url}" download><button>Download</button></a>
+      <button class="copy">Copy link</button><button class="dl">Download</button>
       <button class="del">Delete</button>`;
-    r.querySelector(".name a").textContent=f.name;
+    const link=r.querySelector(".name a"); link.textContent=f.name;
+    if(PRIVATE)link.onclick=e=>{e.preventDefault();r.querySelector(".dl").click()};
+    r.querySelector(".dl").onclick=e=>download(f,e);
     r.querySelector(".copy").onclick=e=>{navigator.clipboard.writeText(location.origin+url);e.target.textContent="Copied!";setTimeout(()=>e.target.textContent="Copy link",1200)};
     r.querySelector(".del").onclick=async()=>{ if(!confirm("Delete "+f.name+"?"))return;
       const res=await fetch(url,{method:"DELETE",headers:hdrs()}); if(!res.ok)alert((await res.json()).error); refresh()};
@@ -333,8 +369,13 @@ def main():
     ap.add_argument("-d", "--dir", default="uploads", help="storage directory")
     ap.add_argument("--token", default=os.environ.get("FILEHOST_TOKEN"),
                     help="require this token to upload/delete (or set FILEHOST_TOKEN)")
+    ap.add_argument("--private", action="store_true",
+                    default=os.environ.get("FILEHOST_PRIVATE", "") not in ("", "0"),
+                    help="also require the Authorization header to list/download (needs --token)")
     ap.add_argument("--max-size", type=float, default=0, help="max upload size in MB (0 = unlimited)")
     args = ap.parse_args()
+    if args.private and not args.token:
+        ap.error("--private requires --token (or FILEHOST_TOKEN)")
 
     os.makedirs(args.dir, exist_ok=True)
     # clean up partial uploads from a previous crash
@@ -344,11 +385,12 @@ def main():
 
     FileHostHandler.root = os.path.abspath(args.dir)
     FileHostHandler.token = args.token
+    FileHostHandler.private = args.private
     FileHostHandler.max_bytes = int(args.max_size * 1024 * 1024)
 
     srv = ThreadingHTTPServer((args.bind, args.port), FileHostHandler)
     print(f"Serving {FileHostHandler.root} on http://{args.bind}:{args.port}"
-          f"  (auth: {'on' if args.token else 'OFF'}, limit: "
+          f"  (auth: {'on' if args.token else 'OFF'}, private: {'on' if args.private else 'off'}, limit: "
           f"{human(FileHostHandler.max_bytes) if FileHostHandler.max_bytes else 'none'})")
     try:
         srv.serve_forever()
